@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include "TD_Camera.h"
 #include "TD_Config.h"
 #include "TD_Scene.h"
@@ -585,7 +587,8 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   }
 
   // one global painter sort
-  if (nRec != 0) qsort(rec_, nRec, sizeof(DrawRec), cmpFarFirst);
+  if (nRec != 0)
+    std::sort(rec_, rec_ + nRec, [](const DrawRec &a, const DrawRec &b) { return farFirst(a, b); });
 
   // shade + draw back-to-front
   const TD_Vec3 L = scene.light.direction();
@@ -786,21 +789,22 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   lastDrawn_ = nRec;
 }
 
-// painter comparator for qsort over DrawRec. draw order:
+// the painter sort's order over DrawRec: whether a is drawn before b.
 //   1. grp ascending   — all body faces (0) before all decals (1)
 //   2. z descending    — far first within a group
 //   3. obj ascending   — tie-break: instances of one mesh tie exactly
 //   4. face ascending  — tie-break: coplanar faces within one object
-// the trailing tie-breaks leave no two records equal, so the unstable,
-// libc-specific qsort yields one deterministic permutation and the sorted
-// output is a pure function of the input.
-int TD_Renderer::cmpFarFirst(const void *a, const void *b) {
-  const DrawRec *ra = (const DrawRec *)a, *rb = (const DrawRec *)b;
-  if (ra->grp != rb->grp) return (int)ra->grp - (int)rb->grp;
-  if (ra->z > rb->z) return -1;
-  if (ra->z < rb->z) return 1;
-  if (ra->obj != rb->obj) return (int)ra->obj - (int)rb->obj;
-  return (int)ra->face - (int)rb->face;
+// the trailing tie-breaks leave no two records equal, so an unstable sort
+// yields one permutation, whatever the library's, and the sorted output is
+// a pure function of the input. no record's z is NaN (a face whose mean
+// depth is not finite gets none), so the order is the strict weak one
+// std::sort needs.
+bool TD_Renderer::farFirst(const DrawRec &a, const DrawRec &b) {
+  if (a.grp != b.grp) return a.grp < b.grp;
+  if (a.z > b.z) return true;
+  if (a.z < b.z) return false;
+  if (a.obj != b.obj) return a.obj < b.obj;
+  return a.face < b.face;
 }
 
 // the cel quantizers. one expression family: td_celBand classifies by

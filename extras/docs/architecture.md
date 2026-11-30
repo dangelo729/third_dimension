@@ -75,10 +75,10 @@ One `scene.render(target)` call performs, in order:
    decal faces are skipped whole (their unshared loop edges would ink as
    permanent boundary rectangles); other modes take no memset and no stores —
    the disabled path is byte-identical.
-6. **Painter sort.** ONE global `qsort` across all objects: group ascending
+6. **Painter sort.** ONE global `std::sort` across all objects: group ascending
    (bodies before decals), depth descending (far first), then object index,
    then face index. The trailing tie-breaks make the frame a pure function of
-   the input on every libc, even when depth ties are common (instances of one
+   the input on every library, even when depth ties are common (instances of one
    mesh, coplanar tiles).
 7. **Shade & draw.** Back to front, per record: `target.setMaterial(ctx)` with
    the face's material, mode, and owning object's base color; then per front

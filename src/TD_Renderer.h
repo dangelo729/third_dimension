@@ -139,9 +139,9 @@ class TD_Renderer {
  private:
   // one draw record per visible face (and, under TD_OUTLINE, per back face of
   // a fill-less object, for its ink), all objects pooled, painter-sorted by
-  // (grp asc, z desc, obj, face) — the trailing tie-breaks make qsort output
-  // deterministic across libcs (multi-object scenes make exact z ties common:
-  // instances of one mesh, coplanar tiles).
+  // (grp asc, z desc, obj, face) — the trailing tie-breaks make the sorted
+  // order one permutation on every library (multi-object scenes make exact z
+  // ties common: instances of one mesh, coplanar tiles).
   struct DrawRec {
     float z;              // mean view-space depth over the face loop (decal-biased)
     uint16_t obj, face;   // scene object index, mesh-local face index
@@ -239,7 +239,7 @@ class TD_Renderer {
   bool ensureCapacity(uint32_t nv, uint32_t nf, uint16_t nobj);
   bool ensureDepth(uint32_t npix);
   bool ensureGroups(uint32_t npix);
-  static int cmpFarFirst(const void *a, const void *b);
+  static bool farFirst(const DrawRec &a, const DrawRec &b);
 
   // the fallible prologue (validate, size, resolve camera) and the infallible
   // body (transform, sort, draw) of one pass. render() runs prepare() before
