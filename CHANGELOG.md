@@ -9,6 +9,38 @@ least a MINOR bump (with an entry here explaining why the pins moved), and any c
 the `TD_Mesh` layout is a new mesh format number plus a MAJOR bump. During 0.x, MINOR
 releases may break API; breaks are called out under a "Breaking" heading.
 
+## [Unreleased]
+
+### Changed
+
+- **A face that crosses the camera's near plane is drawn clipped at it**, in every mode;
+  it used to be skipped whole, so a big face reaching past the camera (a roof, a floor,
+  a long wall) vanished as the camera came close. The near plane is the near-skip
+  distance (`setNearSkip`), while it is above 0. Fills are clipped per triangle at the
+  plane in view space (Sutherland–Hodgman: a triangle or a quad, each new corner found
+  from its edge's corner in front, so faces and triangles sharing an edge meet without a
+  crack), then cut to the guard band on screen, their depth (1/z exactly) and shade
+  carried; lines are cut the same way, so ink stops at the plane with its depth right
+  for the outline depth test. A cut face sorts by its mean depth over its loop clipped
+  at the plane, and its facing, and so its edges' silhouette classification, comes from
+  view space, where a corner behind the eye has no projection. A face wholly behind the
+  plane is still skipped, and `lastNearSkipCount()` counts those; at a near-skip of 0
+  or below, with no plane to clip at, a face with any corner behind it is skipped whole
+  as before. The plane is not capped: a closed mesh it cuts is seen into. **No golden
+  pins moved**: a frame with nothing across the plane makes exactly the target calls it
+  made before (checked over 5,000 random scenes, every mode, the outline with and
+  without its depth test). Memory: none beyond five floats in the renderer; a cut
+  triangle's corners are a fixed scratch on the stack. Cost in a frame with nothing
+  across the plane: one test per drawn face, about 0.3–0.7% more instructions on the
+  host, the frame time the same within its noise. Tested in the near suite
+  (`test/host/test_near.cpp`): a ground strip, a road and a concave U reaching behind
+  the eye fill exactly their ray-cast cover in every mode and nothing past the plane;
+  a road's lines stop at the plane's row; the outline depth test still hides a box
+  under a cut face, in one pass or composed; a cut face's facing is its own (a box cut
+  open is looked into and draws nothing, and inside out covers the screen without a
+  crack); the counts; a cut face's triangle in front draws exactly as a whole face's;
+  and a fuzz around the eye stays in bounds and deterministic.
+
 ## [0.3.0] - 2026-11-23
 
 ### Added

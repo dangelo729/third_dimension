@@ -15,6 +15,7 @@ class TD_Camera;
 struct TD_EdgeTable;          // internal/td_edge_table.h
 struct TD_OutlineCacheEntry;  // TD_Renderer.cpp: cached per-mesh edge tables
 struct TD_BakedEdgesEntry;    // TD_Renderer.cpp: baked tables handed in per mesh
+struct TD_ClipVert;           // TD_Renderer.cpp: a corner of a face cut at the near plane
 
 // the engine: transform -> project -> per-triangle back-face cull -> one
 // global painter sort across all objects -> Gouraud shade -> scanline spans
@@ -26,6 +27,11 @@ struct TD_BakedEdgesEntry;    // TD_Renderer.cpp: baked tables handed in per mes
 // everything is instance state, no globals. one renderer per thread;
 // render() is not ISR-safe and not reentrant; two renderers, two displays,
 // or one scene rendered to several targets are all supported.
+//
+// a face that crosses the camera's near plane (its nearSkip distance, while
+// that is above 0) is drawn clipped at it, in every mode: its fills and its
+// lines are cut where they pass behind the plane, and its facing is read
+// from view space. a face wholly behind the plane is skipped.
 //
 // occlusion is painter's algorithm on per-face mean view depth (TD_OUTLINE
 // adds a per-pixel depth test for its ink, against the frame's own fills):
@@ -134,7 +140,10 @@ class TD_Renderer {
 
   TD_Status lastStatus() const { return (TD_Status)status_; }
   uint32_t lastDrawCount() const { return lastDrawn_; }        // faces drawn
-  uint32_t lastNearSkipCount() const { return lastSkipped_; }  // faces near-skipped
+  // faces dropped at the near plane: wholly behind it, or, with a nearSkip of
+  // 0 or below (no plane to clip at), with any corner behind it; and any
+  // whose depth is not finite.
+  uint32_t lastNearSkipCount() const { return lastSkipped_; }
 
  private:
   // one draw record per visible face (and, under TD_OUTLINE, per back face of
@@ -143,7 +152,8 @@ class TD_Renderer {
   // order one permutation on every library (multi-object scenes make exact z
   // ties common: instances of one mesh, coplanar tiles).
   struct DrawRec {
-    float z;              // mean view-space depth over the face loop (decal-biased)
+    float z;              // mean view-space depth over the face loop, clipped
+                          //   at the near plane where it crosses (decal-biased)
     uint16_t obj, face;   // scene object index, mesh-local face index
     uint8_t grp;          // 0 = body face, 1 = decal (drawn after all body faces)
   };
@@ -170,7 +180,8 @@ class TD_Renderer {
   // TD_ERR_ALLOC having drawn nothing).
   float *sx_ = nullptr, *sy_ = nullptr, *sz_ = nullptr;  // per-vertex screen x/y, view z
   uint32_t capV_ = 0;
-  float *faceZ_ = nullptr;   // per-face mean depth (sentinel on near-skip)
+  float *faceZ_ = nullptr;   // per-face mean depth (sentinel on near-skip,
+                             //   negated for a face cut by the near plane)
   DrawRec *rec_ = nullptr;
   uint8_t *faceFront_ = nullptr;  // per-face facing bits; written only under
                                   //   TD_OUTLINE (silhouette classification)
@@ -231,6 +242,11 @@ class TD_Renderer {
   uint8_t depthGroup_ = 0;
   bool depthTestOn_ = false;
   bool groupsStamp_ = false;
+  // near-plane latches, valid only inside drawFrame: the camera's near
+  // distance and its reciprocal, focal and center, for the faces that cross
+  // the plane.
+  float near_ = 0.0f, invNear_ = 0.0f;
+  float focal_ = 0.0f, pcx_ = 0.0f, pcy_ = 0.0f;
   float cullSign_ = 1.0f;
   uint8_t status_ = TD_OK;
   int16_t tw_ = 0, th_ = 0;  // target dims cached for the frame
@@ -269,16 +285,39 @@ class TD_Renderer {
   void outlineLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t loopStart,
                    uint16_t loopCount, float shade);
 
+  // near-plane clipping, for the faces whose loops cross it (their faceZ_
+  // negated): the sort key over the clipped loop, a face's and a triangle's
+  // facing from view space, a triangle and a face filled clipped, a loop
+  // edge's part in front, and outlineLoop for such a face.
+  float cutKey(const TD_Mesh &msh, uint32_t vb, uint16_t loopStart, uint16_t loopCount) const;
+  TD_Vec3 viewVert(const ObjFrame &of, uint16_t v) const;
+  bool viewFront(const ObjFrame &of, uint16_t a, uint16_t b, uint16_t c) const;
+  bool cutFront(const ObjFrame &of, uint16_t triStart, uint16_t triCount) const;
+  void outlineCutLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t loopStart,
+                      uint16_t loopCount, float shade);
+  void cornerAt(const ObjFrame &of, uint16_t v, float s, TD_ClipVert &p) const;
+  void nearPoint(const ObjFrame &of, uint16_t in, uint16_t out, float sIn, float sOut,
+                 TD_ClipVert &p) const;
+  void fillCut(TD_RenderTarget &t, const ObjFrame &of, uint16_t a, uint16_t b, uint16_t c,
+               float sa, float sb, float sc);
+  void fillCutFace(TD_RenderTarget &t, const TD_Scene &scene, const ObjFrame &of, uint16_t face,
+                   uint8_t mat);
+  bool cutEdge(const ObjFrame &of, uint16_t i, uint16_t j, TD_ClipVert &p, TD_ClipVert &q) const;
+
   // TD_OUTLINE internals: cache lookup/build, and the classified ink pass —
   // one face's loop edges drawn at 2.0 iff boundary, crease, or silhouette
   // (the neighbor across the edge is not known front-facing; a back face, a
   // fill-less object's, draws its boundary and crease edges only), each pixel
-  // depth-tested against the frame's fills. bakedEdges() is the handed-in
-  // table for `mesh` while it applies, else nullptr.
+  // depth-tested against the frame's fills; for a face cut by the near
+  // plane, each edge's part in front. bakedEdges() is the handed-in table
+  // for `mesh` while it applies, else nullptr; inkTables() the one the ink
+  // pass reads.
   bool ensureEdgeTable(const TD_Mesh &mesh);
   const TD_EdgeTable *findEdgeTable(const TD_Mesh &mesh) const;
   const TD_MeshEdges *bakedEdges(const TD_Mesh &mesh) const;
+  bool inkTables(const TD_Mesh &msh, const uint16_t *&oppTab, const uint8_t *&flagTab) const;
   void outlineClassifiedLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t face);
+  void outlineClassifiedCutLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t face);
 };
 
 // the pure cel quantizers, standalone like td_ditherOn: the renderer calls

@@ -83,19 +83,21 @@ order, so the bug hides until you combine axes — then compound poses land
 somewhere unexpected and "pitch" starts rolling once yaw is nonzero.
 Compose in the committed order, or build poses one axis at a time.
 
-## R6 — Depth: view z increases away from the camera; near faces skip whole
+## R6 — Depth: view z increases away from the camera; faces clip at the near plane
 
 The painter's algorithm sorts faces by mean view depth, descending (far
-first). There is **no near-plane clipping**: any face with at least one
-loop vertex closer than the camera's near-skip distance
-(`setNearSkip`, default 0.1 world units) is skipped entirely for that
-frame.
+first). The camera's near-skip distance (`setNearSkip`, default 0.1 world
+units) is its near plane: a face that crosses it is drawn clipped at it,
+fills and lines cut where they pass behind, and sorts by its mean depth over
+its loop clipped there; a face wholly behind it is skipped for that frame.
+At 0 or below there is no plane to clip at, and any face with a loop vertex
+closer than the distance is skipped whole.
 
 *If you assume otherwise:* code that treats small z as far inverts the
-sort. And if you expect clipping, geometry grazing the camera looks like a
-bug: whole faces pop in and out instead of slicing cleanly.
-`renderer.lastNearSkipCount()` reports how many faces were dropped — if it
-is nonzero, back the camera off or shrink the near-skip. See `limits.md`.
+sort. The plane is not capped: a closed mesh cut by it shows its inside
+there, back faces culled, so the camera looks into it.
+`renderer.lastNearSkipCount()` reports how many faces were dropped wholly
+behind the plane. See `limits.md`.
 
 ## R7 — TD_Light stores a world-space unit vector TOWARD the light
 

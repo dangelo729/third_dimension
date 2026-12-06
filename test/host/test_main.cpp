@@ -86,6 +86,7 @@ int main() {
   runPrimitiveTests();
   runLightTests();
   runOutlineTests();
+  runNearTests();
   runExportFixtureTests();
   runDecimatedFixtureTests();
   runQuickstartTests();

@@ -42,10 +42,30 @@ struct TD_BakedEdgesEntry {
   TD_MeshEdges edges;
 };
 
+// a corner of a triangle or a line cut at the near plane, and then at the
+// guard band: screen x and y, view depth z and its reciprocal w (exactly
+// screen-linear across a plane, so a corner made on the band has its depth
+// exact), and the shade s.
+struct TD_ClipVert {
+  float x, y, z, w, s;
+};
+
+// the most corners a cut triangle keeps: three, one more at the near plane,
+// and one more at each of the band's four edges; the margin holds what
+// rounding on a near-degenerate polygon might add, and past it a corner is
+// dropped, never written out of bounds.
+static const int TD_CLIP_CAP = 12;
+
+// faceZ_ of a face cut by the near plane until it is recorded: below the
+// skip sentinel, so the record loop passes it over as it passes a skipped
+// face, and the cut pass after it keys and records it.
+static const float TD_CUT_MARK = -2e30f;
+
 // facing bits (faceFront_), meaningful only while drawing a TD_OUTLINE frame.
 // UNKNOWN covers faces the record loop never classified (near-skipped, or a
 // decal's slot): the neighbor isn't drawn, so an edge against it inks as the
-// boundary of drawn geometry.
+// boundary of drawn geometry. a face cut by the near plane is classified,
+// from view space, by the cut pass.
 enum : uint8_t {
   TD_FACING_BACK = 0,
   TD_FACING_FRONT = 1,
@@ -451,6 +471,16 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   const float focal = camera.focalPx_;
   const float pcx = camera.cx_, pcy = camera.cy_;
   const float nearZ = camera.nearSkip_;
+  // a face that crosses the near plane is clipped at it while the plane is
+  // in front of the eye; at 0 or below (or NaN) there is no plane to clip
+  // at, and a face with a corner behind it is skipped whole.
+  const bool clipOn = nearZ > 0.0f;
+  near_ = nearZ;
+  invNear_ = clipOn ? 1.0f / nearZ : 0.0f;
+  focal_ = focal;
+  pcx_ = pcx;
+  pcy_ = pcy;
+  bool crossed = false;  // some face of the frame crosses the plane, and is kept
 
   // per-object transform into the shared buffers
   uint32_t vertBase = 0, faceBase = 0;
@@ -485,7 +515,7 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
       float px = wx + T.x, py = wy + T.y, pz = wz + T.z;
       uint32_t gi = vertBase + i;
       sz_[gi] = pz;
-      if (pz < nearZ) {  // face-level near-skip catches these below
+      if (pz < nearZ) {  // the face pass below clips or skips their faces
         sx_[gi] = 0.0f;
         sy_[gi] = 0.0f;
         continue;
@@ -495,10 +525,12 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
     }
 
     // mean view depth over each face's original polygon loop (true faces
-    // sort; fan diagonals never skew the key). any loop vertex closer than
-    // nearSkip drops the whole face — there is no near-plane clipping. a
-    // non-finite mean (NaN vertex) degrades to a skipped face instead of
-    // poisoning the sort.
+    // sort; fan diagonals never skew the key). a face with a loop vertex
+    // closer than nearSkip is keyed over its loop clipped at the near plane
+    // (cutKey), or skipped when none of it is in front or there is no plane
+    // to clip at. a non-finite mean (NaN vertex) degrades to a skipped face
+    // instead of poisoning the sort. a face cut by the plane is marked
+    // (TD_CUT_MARK) for the cut pass after the record loop.
     for (uint16_t f = 0; f < msh.nfaces; ++f) {
       uint16_t loopStart = msh.faces[f][2], loopCount = msh.faces[f][3];
       float zsum = 0.0f;
@@ -517,6 +549,13 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
         if (!isfinite(fz)) {
           fz = -1e30f;
           skip = true;
+        }
+      } else if (clipOn) {
+        fz = cutKey(msh, vertBase, loopStart, loopCount);
+        skip = fz <= -1e29f;
+        if (!skip) {
+          fz = TD_CUT_MARK;
+          crossed = true;
         }
       }
       if (skip) ++lastSkipped_;
@@ -543,6 +582,9 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   // rectangles. a fill-less object's back faces get records too, stored
   // BACK, so the ink pass draws their crease and boundary edges. other modes
   // take no memset and no stores: the disabled path stays byte-identical.
+  //
+  // a face cut by the near plane is passed over here (its key the cut mark)
+  // and recorded by the cut pass below.
   const bool outlineMode = mode_ == TD_OUTLINE;
   if (outlineMode) memset(faceFront_, TD_FACING_UNKNOWN, (size_t)faceBase);
   uint32_t nRec = 0;
@@ -575,6 +617,41 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
         // bias by the scale magnitude: the pull must always move decals
         // nearer, and a mirrored (negative-scale) object must not invert
         // its decal stacking order.
+        zkey -= (float)(msh.fattr[f].layer + 1) * TD_DECAL_BIAS * fabsf(of.scale);
+      }
+      rec_[nRec].z = zkey;
+      rec_[nRec].obj = oi;
+      rec_[nRec].face = f;
+      rec_[nRec].grp = grp;
+      ++nRec;
+    }
+    fBase += msh.nfaces;
+  }
+
+  // the cut pass, in a frame with a face cut by the near plane: each such
+  // face keyed over its loop clipped at the plane (cutKey), the key kept
+  // negated in faceZ_, which marks it cut for the draw and ink passes (with
+  // a plane to clip at every other key is at least its distance, above 0),
+  // its facing taken from view space (cutFront: a triangle with a corner
+  // behind faces the eye by its view-space corners, its projection being
+  // meaningless), and recorded as the record loop records any face.
+  fBase = 0;
+  for (uint16_t oi = 0; oi < nKept && crossed; ++oi) {
+    const ObjFrame &of = objs_[oi];
+    const TD_Mesh &msh = *of.mesh;
+    for (uint16_t f = 0; f < msh.nfaces; ++f) {
+      if (faceZ_[fBase + f] != TD_CUT_MARK) continue;
+      const float fz = cutKey(msh, of.vertBase, msh.faces[f][2], msh.faces[f][3]);
+      faceZ_[fBase + f] = -fz;
+      if (outlineMode && msh.fattr && msh.fattr[f].host != TD_NO_HOST) continue;
+      const bool anyFront = cutFront(of, msh.faces[f][0], msh.faces[f][1]);
+      if (outlineMode)
+        faceFront_[fBase + f] = anyFront ? TD_FACING_FRONT : TD_FACING_BACK;
+      if (!anyFront && (!outlineMode || of.fill)) continue;
+      float zkey = fz;
+      uint8_t grp = 0;
+      if (msh.fattr && msh.fattr[f].host != TD_NO_HOST) {
+        grp = 1;
         zkey -= (float)(msh.fattr[f].layer + 1) * TD_DECAL_BIAS * fabsf(of.scale);
       }
       rec_[nRec].z = zkey;
@@ -645,6 +722,7 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
     const uint32_t vb = of.vertBase;
     uint16_t triStart = msh.faces[r.face][0], triCount = msh.faces[r.face][1];
     uint16_t loopStart = msh.faces[r.face][2], loopCount = msh.faces[r.face][3];
+    const bool cut = crossed && faceZ_[of.faceBase + r.face] < 0.0f;  // by the near plane
 
     // whole-object material override; lit defers to the mesh's per-face
     // attributes. wireframe edges always draw as lit (base-colored lines on
@@ -672,6 +750,11 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
       depthOn_ = true;
       depthFlat_ = whiteFill ? 2.0f : 0.0f;
       depthGroup_ = of.group;
+      if (cut) {  // its loop crosses the near plane: filled clipped
+        fillCutFace(target, scene, of, r.face, mat);
+        depthOn_ = false;
+        continue;
+      }
       if (depthTestOn_) {
         // under the depth test the interpolant is 1/z, which is exactly
         // screen-linear across a planar triangle.
@@ -706,7 +789,9 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
     ctx.faceIdx = r.face;
     target.setMaterial(ctx);
 
-    if (mode_ != TD_WIREFRAME && of.fill) {  // a fill-less face goes straight to its ink
+    if (mode_ != TD_WIREFRAME && of.fill && cut) {  // its loop crosses the near plane
+      fillCutFace(target, scene, of, r.face, mat);
+    } else if (mode_ != TD_WIREFRAME && of.fill) {  // a fill-less face goes straight to its ink
       for (uint16_t t = triStart; t < triStart + triCount; ++t) {
         uint16_t a = msh.tris[t][0], b = msh.tris[t][1], c = msh.tris[t][2];
         float ax = sx_[vb + a], ay = sy_[vb + a];
@@ -755,15 +840,18 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
       // re-latched to black so color targets draw them in the exact palette.
       ctx.mat = TD_MATERIAL_BLACK;
       target.setMaterial(ctx);
-      outlineLoop(target, of, loopStart, loopCount, 0.0f);
+      if (cut) outlineCutLoop(target, of, loopStart, loopCount, 0.0f);
+      else outlineLoop(target, of, loopStart, loopCount, 0.0f);
     } else if (mode_ == TD_CEL && celInk_ == TD_CEL_INK_WHITE) {
       // light ink at exact shade 2.0: reads against dark 1-bit backgrounds;
       // the re-latch gives color targets the exact matWhite palette entry.
       ctx.mat = TD_MATERIAL_WHITE;
       target.setMaterial(ctx);
-      outlineLoop(target, of, loopStart, loopCount, 2.0f);
+      if (cut) outlineCutLoop(target, of, loopStart, loopCount, 2.0f);
+      else outlineLoop(target, of, loopStart, loopCount, 2.0f);
     } else if (mode_ == TD_WIREFRAME) {
-      outlineLoop(target, of, loopStart, loopCount, 2.0f);
+      if (cut) outlineCutLoop(target, of, loopStart, loopCount, 2.0f);
+      else outlineLoop(target, of, loopStart, loopCount, 2.0f);
     }
   }
 
@@ -782,7 +870,10 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
       ctx.objectIdx = r.obj;
       ctx.faceIdx = r.face;
       target.setMaterial(ctx);
-      outlineClassifiedLoop(target, of, r.face);
+      if (crossed && faceZ_[of.faceBase + r.face] < 0.0f)  // cut by the near plane
+        outlineClassifiedCutLoop(target, of, r.face);
+      else
+        outlineClassifiedLoop(target, of, r.face);
     }
   }
 
@@ -1268,6 +1359,33 @@ void TD_Renderer::outlineLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t l
   }
 }
 
+// whether a face's loop edge in `slot` inks: a crease or boundary edge
+// (baked flags), or, for a front face, a silhouette edge, the face across it
+// not known front-facing this frame.
+static inline bool tdInks(const uint16_t *oppTab, const uint8_t *flagTab, const uint8_t *facing,
+                          uint16_t slot, bool back) {
+  if (flagTab[slot] != 0) return true;  // crease or boundary
+  if (back) return false;
+  const uint16_t opp = oppTab[slot];
+  return opp == TD_EDGE_NONE || facing[opp] != TD_FACING_FRONT;
+}
+
+// the edge table for `mesh` the ink pass reads, baked or built: false when
+// there is none (prepare builds them).
+bool TD_Renderer::inkTables(const TD_Mesh &msh, const uint16_t *&oppTab,
+                            const uint8_t *&flagTab) const {
+  if (const TD_MeshEdges *baked = bakedEdges(msh)) {
+    oppTab = baked->opp;
+    flagTab = baked->flags;
+    return true;
+  }
+  const TD_EdgeTable *tab = findEdgeTable(msh);
+  if (!tab || tab->nloop != msh.faceVertCount) return false;
+  oppTab = tab->opp;
+  flagTab = tab->flags;
+  return true;
+}
+
 // TD_OUTLINE's ink pass for one drawn face, run after every fill of the
 // frame has landed: each loop edge of a front face draws at 2.0 iff it is a
 // boundary edge, a crease edge (baked flags), or a silhouette edge — the
@@ -1286,15 +1404,7 @@ void TD_Renderer::outlineClassifiedLoop(TD_RenderTarget &t, const ObjFrame &of, 
   const TD_Mesh &msh = *of.mesh;
   const uint16_t *oppTab;
   const uint8_t *flagTab;
-  if (const TD_MeshEdges *baked = bakedEdges(msh)) {
-    oppTab = baked->opp;
-    flagTab = baked->flags;
-  } else {
-    const TD_EdgeTable *tab = findEdgeTable(msh);
-    if (!tab || tab->nloop != msh.faceVertCount) return;  // prepare builds these
-    oppTab = tab->opp;
-    flagTab = tab->flags;
-  }
+  if (!inkTables(msh, oppTab, flagTab)) return;
   const uint32_t vb = of.vertBase;
   const uint16_t loopStart = msh.faces[face][2], loopCount = msh.faces[face][3];
   float slope = 0.0f;
@@ -1312,12 +1422,7 @@ void TD_Renderer::outlineClassifiedLoop(TD_RenderTarget &t, const ObjFrame &of, 
   const bool back = faceFront_[of.faceBase + face] == TD_FACING_BACK;
   for (uint16_t k = 0; k < loopCount; ++k) {
     const uint16_t slot = (uint16_t)(loopStart + k);
-    bool ink = flagTab[slot] != 0;  // crease or boundary
-    if (!ink && !back) {
-      const uint16_t opp = oppTab[slot];
-      ink = opp == TD_EDGE_NONE || faceFront_[of.faceBase + opp] != TD_FACING_FRONT;
-    }
-    if (!ink) continue;
+    if (!tdInks(oppTab, flagTab, faceFront_ + of.faceBase, slot, back)) continue;
     uint32_t i = vb + msh.faceVerts[slot];
     uint32_t j = vb + msh.faceVerts[loopStart + (uint16_t)((k + 1) % loopCount)];
     if (depthTestOn_) {
@@ -1327,4 +1432,339 @@ void TD_Renderer::outlineClassifiedLoop(TD_RenderTarget &t, const ObjFrame &of, 
     }
     drawLineDepth(t, sx_[i], sy_[i], sz_[i], sx_[j], sy_[j], sz_[j], tol, of.group);
   }
+}
+
+// ---- near-plane clipping ---------------------------------------------------
+//
+// a face whose loop crosses the near plane (its faceZ_ negated by the cut
+// pass) is drawn cut at it: each of its triangles with a corner behind is
+// clipped in view space and filled, each loop edge drawn for its part in
+// front. a corner in front keeps the projection the transform gave it, so a
+// cut face meets its neighbors as they are drawn; a point on the plane is
+// found from its edge's corner in front toward the one behind, so every
+// face and triangle sharing the edge finds the same point. a point on the plane projects as far past the target
+// as its offset is over the near distance, so a cut polygon or line is also
+// cut to the guard band before it is drawn, which keeps its coordinates
+// small enough for the fill's and the walk's float steps.
+
+// the sort key of a face whose loop crosses the near plane: its mean view
+// depth over its loop clipped at the plane, the corners in front and, for
+// each loop edge that crosses, its point on the plane. -1e30f, the skip
+// sentinel, when no corner is in front, one is not finite, or the key is
+// past 1e29 (negated, it would read as the sentinel).
+float TD_Renderer::cutKey(const TD_Mesh &msh, uint32_t vb, uint16_t loopStart,
+                          uint16_t loopCount) const {
+  float zsum = 0.0f, all = 0.0f;
+  uint32_t in = 0, n = 0;
+  for (uint16_t k = 0; k < loopCount; ++k) {
+    const float z = sz_[vb + msh.faceVerts[loopStart + k]];
+    const float zn = sz_[vb + msh.faceVerts[loopStart + (uint16_t)((k + 1) % loopCount)]];
+    all += z;
+    const bool front = !(z < near_);
+    if (front) {
+      zsum += z;
+      ++in;
+      ++n;
+    }
+    if (front != !(zn < near_)) {
+      zsum += near_;
+      ++n;
+    }
+  }
+  if (in == 0 || !isfinite(all)) return -1e30f;
+  const float fz = zsum / (float)n;
+  return fz < 1e29f ? fz : -1e30f;
+}
+
+// a mesh vertex in view space, by the transform's own expression; z is the
+// one it stored.
+TD_Vec3 TD_Renderer::viewVert(const ObjFrame &of, uint16_t v) const {
+  const TD_Mat3 &M = of.M;
+  const float vx = of.mesh->verts[v][0], vy = of.mesh->verts[v][1], vz = of.mesh->verts[v][2];
+  const float wx = M.m[0] * vx + M.m[1] * vy + M.m[2] * vz;
+  const float wy = M.m[3] * vx + M.m[4] * vy + M.m[5] * vz;
+  return {wx + of.T.x, wy + of.T.y, sz_[of.vertBase + v]};
+}
+
+// whether a triangle faces the eye, from its corners in view space: the eye,
+// at the origin, is on its front side where the triple product of its
+// corners, times the cull sign, is negative. wherever every corner is in
+// front this is the projected test, whose cross product is -focal^2 times
+// the triple product over the corners' depths; it holds with a corner
+// behind the eye too, where the projection does not.
+bool TD_Renderer::viewFront(const ObjFrame &of, uint16_t a, uint16_t b, uint16_t c) const {
+  const TD_Vec3 A = viewVert(of, a), B = viewVert(of, b), C = viewVert(of, c);
+  return cullSign_ * tdDot(tdCross(tdSub(B, A), tdSub(C, A)), A) < 0.0f;
+}
+
+// the cut pass's any-front test for a face that crosses the near plane: a
+// triangle with every corner in front by its projection, as the record
+// loop tests any face's, one with a corner behind by viewFront.
+bool TD_Renderer::cutFront(const ObjFrame &of, uint16_t triStart, uint16_t triCount) const {
+  const TD_Mesh &msh = *of.mesh;
+  const uint32_t vb = of.vertBase;
+  for (uint16_t t = triStart; t < triStart + triCount; ++t) {
+    uint16_t a = msh.tris[t][0], b = msh.tris[t][1], c = msh.tris[t][2];
+    if (sz_[vb + a] < near_ || sz_[vb + b] < near_ || sz_[vb + c] < near_) {
+      if (viewFront(of, a, b, c)) return true;
+      continue;
+    }
+    float ax = sx_[vb + a], ay = sy_[vb + a];
+    float cross =
+        (sx_[vb + b] - ax) * (sy_[vb + c] - ay) - (sy_[vb + b] - ay) * (sx_[vb + c] - ax);
+    if (cullSign_ * cross > 0.0f) return true;
+  }
+  return false;
+}
+
+// outlineLoop for a face that crosses the near plane: each edge's part in
+// front of it (cutEdge).
+void TD_Renderer::outlineCutLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t loopStart,
+                                 uint16_t loopCount, float shade) {
+  const TD_Mesh &msh = *of.mesh;
+  for (uint16_t k = 0; k < loopCount; ++k) {
+    TD_ClipVert p, q;
+    if (cutEdge(of, msh.faceVerts[loopStart + k],
+                msh.faceVerts[loopStart + (uint16_t)((k + 1) % loopCount)], p, q))
+      drawLineShade(t, p.x, p.y, q.x, q.y, shade);
+  }
+}
+
+// a corner in front of the plane, as the transform projected it, shade s.
+void TD_Renderer::cornerAt(const ObjFrame &of, uint16_t v, float s, TD_ClipVert &p) const {
+  const uint32_t g = of.vertBase + v;
+  p.x = sx_[g];
+  p.y = sy_[g];
+  p.z = sz_[g];
+  p.w = 1.0f / sz_[g];
+  p.s = s;
+}
+
+// the point on the near plane of the edge from corner `in`, in front, to
+// corner `out`, behind: found along the edge in view space from `in`, the
+// shade with it, and projected as the transform projects.
+void TD_Renderer::nearPoint(const ObjFrame &of, uint16_t in, uint16_t out, float sIn,
+                            float sOut, TD_ClipVert &p) const {
+  const TD_Vec3 I = viewVert(of, in), O = viewVert(of, out);
+  const float t = (I.z - near_) / (I.z - O.z);
+  const float px = I.x + (O.x - I.x) * t, py = I.y + (O.y - I.y) * t;
+  p.x = pcx_ + focal_ * px / near_;  // multiply before divide
+  p.y = pcy_ - focal_ * py / near_;
+  p.z = near_;
+  p.w = invNear_;
+  p.s = sIn + (sOut - sIn) * t;
+}
+
+// a polygon edge's point on one edge of the guard band, where its `axis`
+// coordinate (0 x, 1 y) is `edge`: found from the corner inside, the other
+// coordinate, 1/z and the shade screen-linear, as the fill takes them, and
+// the depth from 1/z.
+static void tdBandPoint(const TD_ClipVert &in, const TD_ClipVert &out, int axis, float edge,
+                        TD_ClipVert &p) {
+  const float a0 = axis ? in.y : in.x, a1 = axis ? out.y : out.x;
+  const float t = (edge - a0) / (a1 - a0);
+  p.x = axis ? in.x + (out.x - in.x) * t : edge;
+  p.y = axis ? edge : in.y + (out.y - in.y) * t;
+  p.w = in.w + (out.w - in.w) * t;
+  p.z = 1.0f / p.w;
+  p.s = in.s + (out.s - in.s) * t;
+}
+
+// sutherland-hodgman of polygon `in` (n corners) against one edge of the
+// guard band, keeping the part where sign * the axis coordinate is at most
+// lim, into `out`; returns its corners.
+static int tdBandEdge(const TD_ClipVert *in, int n, TD_ClipVert *out, int axis, float sign,
+                      float lim) {
+  int m = 0;
+  for (int k = 0; k < n; ++k) {
+    const TD_ClipVert &c = in[k], &d = in[k + 1 == n ? 0 : k + 1];
+    const bool cIn = sign * (axis ? c.y : c.x) <= lim;
+    const bool dIn = sign * (axis ? d.y : d.x) <= lim;
+    if (cIn && m < TD_CLIP_CAP) out[m++] = c;
+    if (cIn != dIn && m < TD_CLIP_CAP) {
+      if (cIn) tdBandPoint(c, d, axis, sign * lim, out[m]);
+      else tdBandPoint(d, c, axis, sign * lim, out[m]);
+      ++m;
+    }
+  }
+  return m;
+}
+
+// a triangle with a corner behind the near plane: sutherland-hodgman against
+// the plane in view space (a triangle or a quad), then, when a corner lands
+// past the guard band, against the band's four edges on screen, and what is
+// left filled as a fan. the interpolant is the fill's own: 1/z under the
+// outline depth test, view depth under the outline fill, else the shade,
+// sa, sb and sc at the corners.
+void TD_Renderer::fillCut(TD_RenderTarget &t, const ObjFrame &of, uint16_t a, uint16_t b,
+                          uint16_t c, float sa, float sb, float sc) {
+  TD_ClipVert p[TD_CLIP_CAP], q[TD_CLIP_CAP];
+  const uint16_t v[3] = {a, b, c};
+  const float sh[3] = {sa, sb, sc};
+  int n = 0;
+  for (int k = 0; k < 3; ++k) {
+    const int l = k == 2 ? 0 : k + 1;
+    const bool kIn = !(sz_[of.vertBase + v[k]] < near_);
+    const bool lIn = !(sz_[of.vertBase + v[l]] < near_);
+    const float sk = sh[k], sl = sh[l];
+    if (kIn) cornerAt(of, v[k], sk, p[n++]);
+    if (kIn != lIn) {
+      if (kIn) nearPoint(of, v[k], v[l], sk, sl, p[n]);
+      else nearPoint(of, v[l], v[k], sl, sk, p[n]);
+      ++n;
+    }
+  }
+  if (n < 3) return;
+  const float bx = (float)TD_GUARD_BAND * (float)tw_;
+  const float by = (float)TD_GUARD_BAND * (float)th_;
+  bool inside = true;
+  for (int k = 0; k < n; ++k)
+    inside = inside && p[k].x >= -bx && p[k].x <= bx && p[k].y >= -by && p[k].y <= by;
+  if (!inside) {
+    n = tdBandEdge(p, n, q, 0, -1.0f, bx);
+    n = tdBandEdge(q, n, p, 0, 1.0f, bx);
+    n = tdBandEdge(p, n, q, 1, -1.0f, by);
+    n = tdBandEdge(q, n, p, 1, 1.0f, by);
+  }
+  float val[TD_CLIP_CAP];
+  for (int k = 0; k < n; ++k) val[k] = depthOn_ ? (depthTestOn_ ? p[k].w : p[k].z) : p[k].s;
+  for (int k = 1; k + 1 < n; ++k)
+    fillTri(t, p[0].x, p[0].y, val[0], p[k].x, p[k].y, val[k], p[k + 1].x, p[k + 1].y, val[k + 1]);
+}
+
+// outlineClassifiedLoop for a face that crosses the near plane: the same
+// edges ink, each drawn, and its slope taken, for its part in front of the
+// plane (cutEdge), its depth along it the line's own.
+void TD_Renderer::outlineClassifiedCutLoop(TD_RenderTarget &t, const ObjFrame &of,
+                                           uint16_t face) {
+  const TD_Mesh &msh = *of.mesh;
+  const uint16_t *oppTab;
+  const uint8_t *flagTab;
+  if (!inkTables(msh, oppTab, flagTab)) return;
+  const uint16_t loopStart = msh.faces[face][2], loopCount = msh.faces[face][3];
+  float slope = 0.0f;
+  for (uint16_t k = 0; k < loopCount; ++k) {
+    TD_ClipVert p, q;
+    if (!cutEdge(of, msh.faceVerts[loopStart + k],
+                 msh.faceVerts[loopStart + (uint16_t)((k + 1) % loopCount)], p, q))
+      continue;
+    float ex = q.x - p.x, ey = q.y - p.y;
+    float len = sqrtf(ex * ex + ey * ey);
+    if (len < 1.0f) len = 1.0f;
+    float s = fabsf(q.z - p.z) / len;
+    if (s > slope) slope = s;
+  }
+  const float tol = TD_OUTLINE_DEPTH_TOL_PX * slope + fabsf(faceZ_[of.faceBase + face]) * 1e-5f;
+  const bool back = faceFront_[of.faceBase + face] == TD_FACING_BACK;
+  for (uint16_t k = 0; k < loopCount; ++k) {
+    const uint16_t slot = (uint16_t)(loopStart + k);
+    if (!tdInks(oppTab, flagTab, faceFront_ + of.faceBase, slot, back)) continue;
+    TD_ClipVert p, q;
+    if (!cutEdge(of, msh.faceVerts[slot],
+                 msh.faceVerts[loopStart + (uint16_t)((k + 1) % loopCount)], p, q))
+      continue;
+    if (depthTestOn_) drawLineDepth(t, p.x, p.y, p.w, q.x, q.y, q.w, tol, of.group);
+    else drawLineDepth(t, p.x, p.y, p.z, q.x, q.y, q.z, tol, of.group);
+  }
+}
+
+// the fill of a face that crosses the near plane, for the draw loop, its
+// material latched: a triangle with every corner in front fills exactly as
+// the draw loop fills it, one with a corner behind through fillCut. the
+// outline fill fills every triangle; the other modes cull each by its
+// projection or, with a corner behind, by viewFront, and shade its corners
+// with the draw loop's own expression, repeated here so the loop itself
+// stays as it is (the near suite pins the two together).
+void TD_Renderer::fillCutFace(TD_RenderTarget &t, const TD_Scene &scene, const ObjFrame &of,
+                              uint16_t face, uint8_t mat) {
+  const TD_Mesh &msh = *of.mesh;
+  const uint32_t vb = of.vertBase;
+  const uint16_t triStart = msh.faces[face][0], triCount = msh.faces[face][1];
+  const TD_Vec3 L = scene.light.direction();
+  const float lightIntensity = scene.light.intensity();
+  const TD_Light *extraLights = scene.firstExtraLight();
+  const float ambient = scene.ambient();
+  for (uint16_t tr = triStart; tr < triStart + triCount; ++tr) {
+    uint16_t a = msh.tris[tr][0], b = msh.tris[tr][1], c = msh.tris[tr][2];
+    const bool behind = sz_[vb + a] < near_ || sz_[vb + b] < near_ || sz_[vb + c] < near_;
+    float ax = sx_[vb + a], ay = sy_[vb + a];
+    float bx = sx_[vb + b], by = sy_[vb + b];
+    float ccx = sx_[vb + c], ccy = sy_[vb + c];
+    if (depthOn_) {
+      if (behind) fillCut(t, of, a, b, c, 0.0f, 0.0f, 0.0f);
+      else if (depthTestOn_)
+        fillTri(t, ax, ay, 1.0f / sz_[vb + a], bx, by, 1.0f / sz_[vb + b], ccx, ccy,
+                1.0f / sz_[vb + c]);
+      else fillTri(t, ax, ay, sz_[vb + a], bx, by, sz_[vb + b], ccx, ccy, sz_[vb + c]);
+      continue;
+    }
+    if (behind) {
+      if (!viewFront(of, a, b, c)) continue;
+    } else {
+      float cross = (bx - ax) * (ccy - ay) - (by - ay) * (ccx - ax);
+      if (cullSign_ * cross <= 0.0f) continue;
+    }
+    float sh[3] = {2.0f, 2.0f, 2.0f};
+    if (mat == TD_MATERIAL_BLACK) {
+      sh[0] = sh[1] = sh[2] = 0.0f;
+    } else if ((mode_ == TD_SHADED || mode_ == TD_CEL) && mat == TD_MATERIAL_LIT) {
+      const TD_Mat3 &N = of.N;
+      for (int k = 0; k < 3; ++k) {
+        const float *cn = msh.cnorms[3 * tr + k];
+        float nx = N.m[0] * cn[0] + N.m[1] * cn[1] + N.m[2] * cn[2];
+        float ny = N.m[3] * cn[0] + N.m[4] * cn[1] + N.m[5] * cn[2];
+        float nz = N.m[6] * cn[0] + N.m[7] * cn[1] + N.m[8] * cn[2];
+        float diff = nx * L.x + ny * L.y + nz * L.z;
+        if (diff < 0.0f) diff = 0.0f;
+        float lit = ambient + (1.0f - ambient) * diff * lightIntensity;
+        for (const TD_Light *el = extraLights; el; el = el->next_) {
+          float d = nx * el->dir_.x + ny * el->dir_.y + nz * el->dir_.z;
+          if (d < 0.0f) d = 0.0f;
+          lit += (1.0f - ambient) * d * el->intensity_;
+        }
+        sh[k] = lit > 1.0f ? 1.0f : lit;
+      }
+    }
+    if (behind) fillCut(t, of, a, b, c, sh[0], sh[1], sh[2]);
+    else fillTri(t, ax, ay, sh[0], bx, by, sh[1], ccx, ccy, sh[2]);
+  }
+}
+
+// the part of loop edge i -> j (mesh-local corners) in front of the near
+// plane, in p and q: false when none of it is, or none of it reaches the
+// guard band. an edge wholly in front is i -> j as projected; one that
+// crosses runs from its corner in front to its point on the plane, cut to
+// the band (the depth at a cut end exact, 1/z being screen-linear), so the
+// walk starts at its own corner and its depth along it is the line's own.
+bool TD_Renderer::cutEdge(const ObjFrame &of, uint16_t i, uint16_t j, TD_ClipVert &p,
+                          TD_ClipVert &q) const {
+  const bool iIn = !(sz_[of.vertBase + i] < near_), jIn = !(sz_[of.vertBase + j] < near_);
+  if (iIn && jIn) {
+    cornerAt(of, i, 0.0f, p);
+    cornerAt(of, j, 0.0f, q);
+    return true;
+  }
+  if (!iIn && !jIn) return false;
+  const uint16_t in = iIn ? i : j, out = iIn ? j : i;
+  cornerAt(of, in, 0.0f, p);
+  nearPoint(of, in, out, 0.0f, 0.0f, q);
+  const float bx = (float)TD_GUARD_BAND * (float)tw_;
+  const float by = (float)TD_GUARD_BAND * (float)th_;
+  const float dxf = q.x - p.x, dyf = q.y - p.y, dwf = q.w - p.w;
+  if (!(isfinite(p.x) && isfinite(p.y) && isfinite(dxf) && isfinite(dyf))) return false;
+  float t0 = 0.0f, t1 = 1.0f;
+  if (!clipToBand(p.x, p.y, dxf, dyf, bx, by, t0, t1)) return false;
+  if (t1 < 1.0f) {  // the far end first: it derives from p
+    q.x = p.x + t1 * dxf;
+    q.y = p.y + t1 * dyf;
+    q.w = p.w + t1 * dwf;
+    q.z = 1.0f / q.w;
+  }
+  if (t0 > 0.0f) {
+    p.x = p.x + t0 * dxf;
+    p.y = p.y + t0 * dyf;
+    p.w = p.w + t0 * dwf;
+    p.z = 1.0f / p.w;
+  }
+  return true;
 }

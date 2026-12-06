@@ -82,6 +82,7 @@ void runCelTests();
 void runPrimitiveTests();
 void runLightTests();
 void runOutlineTests();
+void runNearTests();
 void runExportFixtureTests();
 void runDecimatedFixtureTests();
 void runQuickstartTests();

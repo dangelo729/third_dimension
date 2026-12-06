@@ -62,9 +62,10 @@ One `scene.render(target)` call performs, in order:
    into the shared screen-x / screen-y / view-z buffers at the object's running
    offset.
 4. **Project.** `sx = cx + focal·x/z`, `sy = cy − focal·y/z` — the one and only
-   y-flip in the library. There is no near-plane clipping: any face with a loop
-   vertex closer than the camera's near-skip distance drops whole (sentinel
-   depth). See `limits.md`.
+   y-flip in the library. A face with a loop vertex closer than the camera's
+   near-skip distance crosses the near plane: it is marked to be drawn clipped
+   (stage 5), or drops whole (sentinel depth) when no corner is in front or the
+   distance is 0 or below. See `conventions.md` R6.
 5. **Cull & collect.** Per face, a per-*triangle* any-front test — a non-planar
    quad's fan triangles may disagree, and the face draws if any triangle fronts.
    Survivors become draw records carrying mean loop depth. Decal faces (per-face
@@ -74,7 +75,17 @@ One `scene.render(target)` call performs, in order:
    faces) into a per-face byte for stage 7's silhouette classification, and
    decal faces are skipped whole (their unshared loop edges would ink as
    permanent boundary rectangles); other modes take no memset and no stores —
-   the disabled path is byte-identical.
+   the disabled path is byte-identical. In a frame with a face across the near
+   plane, a pass after this one records each such face: keyed by its mean depth
+   over its loop clipped at the plane, its facing taken from view space (the
+   eye's side of each triangle's plane, which the projection cannot give for a
+   corner behind the eye). Its fills are clipped per triangle at the plane in
+   view space (Sutherland–Hodgman, a triangle or a quad, new corners found
+   from the edge's corner in front so faces sharing an edge agree), then to
+   the guard band on screen, the interpolants screen-linear there (1/z
+   exactly); its lines are cut the same way, so ink stops at the plane with
+   its depth correct for the outline depth test. A frame with nothing across
+   the plane draws exactly as without clipping.
 6. **Painter sort.** ONE global `std::sort` across all objects: group ascending
    (bodies before decals), depth descending (far first), then object index,
    then face index. The trailing tie-breaks make the frame a pure function of

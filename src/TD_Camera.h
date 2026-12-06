@@ -45,11 +45,13 @@ class TD_Camera {
 
   // ---- projection details ----
   void setCenterPixels(float cx, float cy);  // principal point override
-  // faces with any loop vertex closer than this (view z) are skipped whole —
-  // there is no near-plane clipping; this bounds focal/z blowup. any value
-  // is taken: at 0 or below, faces reaching the eye's plane or behind it are
-  // drawn, wrongly, since a point behind the eye projects mirrored through
-  // the center.
+  // the near plane, at this view z: a face that crosses it is drawn clipped
+  // at it, its fills and lines cut where they pass behind; a face wholly
+  // behind it is skipped. any value is taken: at 0 or below there is no
+  // plane to clip at, and faces with any loop vertex closer than this are
+  // skipped whole, while those reaching the eye's plane or behind it but
+  // not past this are drawn, wrongly, since a point behind the eye projects
+  // mirrored through the center.
   void setNearSkip(float worldUnits);
 
   // ---- resolved state (used by the renderer; public for host tests) ----

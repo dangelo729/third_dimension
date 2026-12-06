@@ -48,16 +48,20 @@ units and keeps negative-scale objects from inverting decal order. For the
 bias to beat floating-point noise in the depth sums, keep
 `cameraDistance / objectScale` below roughly 1000 for decal-bearing objects.
 
-## No near clipping
+## Near clipping
 
-Faces are never sliced by a near plane. A face with **any** loop vertex
-closer than the camera's near-skip distance (`TD_Camera::setNearSkip`,
-default 0.1 world units) is skipped whole for that frame — geometry crossing
-the threshold *pops* instead of clipping. When models vanish piecemeal as
-the camera closes in, `renderer.lastNearSkipCount()` returns the faces
-dropped last frame (0 means near-skip is not the cause). Mitigate by keeping
-the camera out of the geometry, lowering `setNearSkip`, or tessellating so
-faces are smaller than the pop.
+A face crossing the camera's near plane (`TD_Camera::setNearSkip`, default
+0.1 world units) is clipped at it, and a face wholly behind it is skipped;
+with the distance at 0 or below a face with any loop vertex closer than it
+is skipped whole. The plane is not capped, so a closed mesh it cuts is seen
+into, and the cut itself draws no line. A point on the plane projects as far
+off screen as its offset is over the near distance; cut polygons and lines
+are brought back to the guard band before they are drawn, but a face just
+in front of the plane, not crossing it, is drawn as projected — keep the
+near distance as large as the scene allows. Faces cut by the plane shade
+with their corners' shades interpolated along the cut edges, then
+screen-linearly as any face; the cut-face path repeats the draw loop's shade
+expression (the near suite pins the two together).
 
 ## Screen-linear Gouraud
 
@@ -137,7 +141,9 @@ plus one list pointer per light:
   line there can drop or flicker for a frame — PicoCAD meshes are the main
   source of such quads. Near-skipped neighbors ink deterministically (the
   unknown face is not drawn, so the edge is the boundary of drawn
-  geometry); that edge can flicker as faces graze `setNearSkip`.
+  geometry). A face cut by the near plane is classified from view space,
+  so its edges ink as any face's, each for its part in front of the
+  plane.
 - **Hidden-line removal is a per-pixel depth test against the frame's own
   fills**, independent of the painter order: an ink pixel draws where the
   edge's depth is within `TD_OUTLINE_DEPTH_TOL_PX` pixels' worth of its
