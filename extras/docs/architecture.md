@@ -171,7 +171,10 @@ renderer, and is listed only to complete the per-frame memory picture.
 Growth is **exact-fit, high-water**: buffers grow to the largest scene seen and
 stay there (deterministic, no doubling slack). Pointers are reassigned only on a
 successful allocation, so a failed grow leaves the previous buffers valid and
-the render fails cleanly (stage 1). `TD_Renderer::reserve(maxVerts, maxFaces,
+the render fails cleanly (stage 1). The outline depth and line-group buffers are
+the exception: a grow frees the old one before allocating the larger, since a
+new one is cleared before use, so a large target never holds both at once; a
+failed grow there leaves none, and the render fails the same way. `TD_Renderer::reserve(maxVerts, maxFaces,
 maxObjects)` moves this into `setup()`, where failure is visible;
 `releaseBuffers()` returns the memory between scenes. Sizing math and worked
 examples are in `limits.md`.

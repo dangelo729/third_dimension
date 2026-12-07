@@ -41,6 +41,13 @@ releases may break API; breaks are called out under a "Breaking" heading.
   crack); the counts; a cut face's triangle in front draws exactly as a whole face's;
   and a fuzz around the eye stays in bounds and deterministic.
 
+### Fixed
+
+- **A target grown a step at a time keeps rendering in fixed memory.** The outline depth
+  and line-group buffers free the old one before allocating the larger; holding both
+  fragmented a fixed heap until a grow failed and every larger frame returned
+  `TD_ERR_ALLOC`. No golden pins moved.
+
 ## [0.3.0] - 2026-11-23
 
 ### Added

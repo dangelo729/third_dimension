@@ -243,7 +243,9 @@ void setup() {
 `releaseBuffers()` frees the renderer's working memory between scenes. A
 mid-run grow that fails still fails cleanly: pointers are reassigned only on
 success, `render()` returns false with `lastStatus() == TD_ERR_ALLOC`, and
-the target is untouched (no partial geometry).
+the target is untouched (no partial geometry). The outline depth and
+line-group buffers free the old one before allocating the larger, so a target
+growing a step at a time never needs both at once.
 
 ## Reentrancy
 

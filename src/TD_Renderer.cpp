@@ -180,30 +180,37 @@ static inline bool tdKeepObject(const TD_Object &o) {
 }
 
 // the TD_OUTLINE depth buffer: one float per target pixel, grown to the
-// largest target seen and reassigned only on success, like the rest.
+// largest target seen. a grow frees the old buffer before allocating the
+// larger, so the two are never held at once: a new buffer is cleared
+// before use, so nothing in the old one is kept. a failed grow leaves no
+// buffer (capacity 0), and render() fails as for any other buffer.
 bool TD_Renderer::ensureDepth(uint32_t npix) {
   if (npix <= capDepth_) return true;
   if (npix > 0x0FFFFFFFu) return false;
+  free(depth_);
+  depth_ = nullptr;
+  capDepth_ = 0;
+  depthClearPending_ = true;  // a new buffer holds nothing the depth test can keep
   float *p = (float *)malloc((size_t)npix * sizeof(float));
   if (!p) return false;
-  free(depth_);
   depth_ = p;
   capDepth_ = npix;
-  depthClearPending_ = true;  // a new buffer holds nothing the depth test can keep
   return true;
 }
 
 // the TD_OUTLINE line-group buffer beside it: one byte per target pixel,
-// grown the same way, allocated only for a frame with a line group. it
-// starts zeroed (no group), which is what every fill drawn before it in a
-// depth-tested frame would have stamped.
+// grown the same way, the old freed first, allocated only for a frame with
+// a line group. it starts zeroed (no group), which is what every fill
+// drawn before it in a depth-tested frame would have stamped.
 bool TD_Renderer::ensureGroups(uint32_t npix) {
   if (npix <= capGroups_) return true;
   if (npix > 0x0FFFFFFFu) return false;
+  free(groups_);
+  groups_ = nullptr;
+  capGroups_ = 0;
   uint8_t *p = (uint8_t *)malloc((size_t)npix);
   if (!p) return false;
   memset(p, 0, (size_t)npix);
-  free(groups_);
   groups_ = p;
   capGroups_ = npix;
   return true;
