@@ -91,6 +91,17 @@ class TD_Renderer {
   // next pass that draws anything (an empty pass leaves the clear pending).
   void clearOutlineDepth() { depthClearPending_ = true; }
 
+  // TD_OUTLINE's fills paint the background shade over what the target
+  // holds (the default), so a face hides whatever was drawn there before the
+  // pass. off, a dark fill keeps its depth and paints nothing: for a caller
+  // that clears the target and draws its picture in one pass, on a target
+  // that plots as it goes (an ordered dither), the frame is the same and
+  // the fills cost no pixel. under a diffusion dither a pixel not painted is
+  // one untouched. a WHITE face's fill always paints. not read under
+  // setOutlineDepthTest.
+  void setOutlinePaint(bool on) { outlinePaint_ = on; }
+  bool outlinePaint() const { return outlinePaint_; }
+
   // optional setup-time build of the edge tables for every kept mesh in the
   // scene, so allocation failure is visible at init (the reserve() doctrine);
   // otherwise tables build lazily in the prepare stage of the first OUTLINE
@@ -144,6 +155,11 @@ class TD_Renderer {
   // 0 or below (no plane to clip at), with any corner behind it; and any
   // whose depth is not finite.
   uint32_t lastNearSkipCount() const { return lastSkipped_; }
+  // the last pass was a plain outline frame, drawn unsorted: TD_OUTLINE with
+  // no depth test, every object filled, not white, with no face attributes
+  // and of one base color, and every vertex in front of the near plane. any
+  // other frame is drawn in the painter's order.
+  bool lastFramePlain() const { return lastPlain_; }
 
  private:
   // one draw record per visible face (and, under TD_OUTLINE, per back face of
@@ -242,6 +258,15 @@ class TD_Renderer {
   uint8_t depthGroup_ = 0;
   bool depthTestOn_ = false;
   bool groupsStamp_ = false;
+  bool outlinePaint_ = true;
+  // ink latches, valid only inside drawFrame: the edge tables of the mesh
+  // last inked, and whether faceZ_ holds the frame's keys (a plain outline
+  // frame keys nothing).
+  const TD_Mesh *inkMesh_ = nullptr;
+  const uint16_t *inkOpp_ = nullptr;
+  const uint8_t *inkFlags_ = nullptr;
+  bool inkHave_ = false;
+  bool inkKeys_ = true;
   // near-plane latches, valid only inside drawFrame: the camera's near
   // distance and its reciprocal, focal and center, for the faces that cross
   // the plane.
@@ -251,6 +276,7 @@ class TD_Renderer {
   uint8_t status_ = TD_OK;
   int16_t tw_ = 0, th_ = 0;  // target dims cached for the frame
   uint32_t lastDrawn_ = 0, lastSkipped_ = 0;
+  bool lastPlain_ = false;
 
   bool ensureCapacity(uint32_t nv, uint32_t nf, uint16_t nobj);
   bool ensureDepth(uint32_t npix);
@@ -263,6 +289,8 @@ class TD_Renderer {
   // bracket.
   bool prepare(const TD_Scene &scene, TD_Camera &camera, TD_RenderTarget &target);
   void drawFrame(const TD_Scene &scene, const TD_Camera &camera, TD_RenderTarget &target);
+  void faceKeys(uint16_t oi, bool clipOn, float nearZ, bool &crossed);
+  void drawOutlinePlain(TD_RenderTarget &target, uint16_t nKept);
 
   // rasterization: scanline fill sampling pixel centers, half-open
   // right/bottom (adjacent triangles neither crack nor double-draw); spans

@@ -11,8 +11,33 @@ releases may break API; breaks are called out under a "Breaking" heading.
 
 ## [Unreleased]
 
+### Added
+
+- **`TD_Renderer::setOutlinePaint(false)`**: `TD_OUTLINE`'s dark fills keep their depth
+  and paint no pixel, for a sketch that clears its target and draws its picture in one
+  pass on an ordered dither: the frame is the same and the fills cost no plot. On by
+  default: a fill hides what was drawn under it. A white face's fill always paints.
+- **`TD_Renderer::lastFramePlain()`**: whether the last pass was a plain outline frame
+  (below).
+
 ### Changed
 
+- **A plain `TD_OUTLINE` frame is drawn unsorted, to the same pixels.** With no depth
+  test, every object filled and not white, no face attributes, one base color and
+  nothing behind the near plane, every fill is dark and keeps only the nearest depth
+  and every line is lit where the depths let it, so the faces' order changes no pixel.
+  Such a frame makes no draw record, no sort key and no sort; the ink keys a face
+  itself, and only when one of its edges inks. No pin moved. One thing follows the
+  order: where two fills of different line groups are exactly as near at a pixel, the
+  first drawn keeps it, now the earlier object's. A target that logs its calls sees the
+  faces in mesh order; the suite's seam check compares each face's calls, in any order.
+- **The outline's ink asks first**: a face none of whose edges inks costs no slope and no
+  tolerance, and a mesh's edge table is looked up once an object, not once a face.
+- **A triangle with no pixel returns early**: no row's center between its top and bottom,
+  or no column's between its leftmost and rightmost corner. A line with both ends inside
+  the guard band skips the clip.
+- On a Teensy 4.1 the frame of a 128 x 64 outline scene of 5,300 faces, most of them
+  smaller than a pixel, took 6 ms less (17.1 to 11.1 ms, its fills unpainted).
 - **A face that crosses the camera's near plane is drawn clipped at it**, in every mode;
   it used to be skipped whole, so a big face reaching past the camera (a roof, a floor,
   a long wall) vanished as the camera came close. The near plane is the near-skip

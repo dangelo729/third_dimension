@@ -75,6 +75,9 @@ invalidateOutline	KEYWORD2
 setOutlineDepthTest	KEYWORD2
 outlineDepthTest	KEYWORD2
 clearOutlineDepth	KEYWORD2
+setOutlinePaint	KEYWORD2
+outlinePaint	KEYWORD2
+lastFramePlain	KEYWORD2
 lastStatus	KEYWORD2
 lastDrawCount	KEYWORD2
 lastNearSkipCount	KEYWORD2

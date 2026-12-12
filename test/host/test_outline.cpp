@@ -206,11 +206,16 @@ static bool noneLit3(const uint8_t (*m)[W], int x, int y) {
   return true;
 }
 
-// FNV-1a over every call a render makes across the seam, in order, floats
-// by their bits: two renders that hash alike made the same calls.
+// FNV-1a over the calls a render makes across the seam, floats by their
+// bits: each face's calls in their order (a material opens a face's), the
+// faces summed in any order. two renders whose totals are alike made the
+// same calls for every face.
 struct SeamLog : TD_RenderTarget {
-  uint64_t h = 1469598103934665603ULL;
+  static constexpr uint64_t kBasis = 1469598103934665603ULL;
+  uint64_t h = kBasis;   // the open face's calls, in their order
+  uint64_t sum = 0;      // the faces closed so far, in any order
   long spans = 0;
+  uint64_t total() const { return sum + h; }
   void mix(const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
     for (size_t i = 0; i < n; ++i) {
@@ -221,6 +226,8 @@ struct SeamLog : TD_RenderTarget {
   int16_t width() override { return W; }
   int16_t height() override { return H; }
   void setMaterial(const TD_MaterialCtx &ctx) override {
+    sum += h;  // a material opens a face's calls
+    h = kBasis;
     const uint8_t tag = 'm';
     mix(&tag, 1);
     mix(&ctx.mat, sizeof ctx.mat);
@@ -1705,7 +1712,9 @@ void runOutlineTests() {
   // ---- O10f. the depth test in one render() ----
   // where the painter's order is right the depth test changes nothing: the
   // K5 barrel draws the pinned O1 frame, through exactly the seam calls the
-  // default makes (every span passes whole). where it is wrong the depth
+  // default makes for each face (every span passes whole; the default, a
+  // plain frame, takes its faces in mesh order, the depth test in the
+  // painter's). where it is wrong the depth
   // test is right: a white box over the far half of a ground of two huge
   // triangles sorts before the ground (its mean depth is farther) and by
   // default the ground covers its fill; under the depth test it draws
@@ -1724,7 +1733,7 @@ void runOutlineTests() {
     CHECK(scene.renderer().render(scene, scene.camera, tested), "seam log render failed");
     scene.setOutlineDepthTest(false);
     CHECK(scene.renderer().render(scene, scene.camera, plainLog), "seam log render failed");
-    CHECK(tested.spans > 0 && tested.h == plainLog.h && tested.spans == plainLog.spans,
+    CHECK(tested.spans > 0 && tested.total() == plainLog.total() && tested.spans == plainLog.spans,
           "where every span passes, the depth test must make the default's seam calls (%ld vs %ld spans)",
           tested.spans, plainLog.spans);
 
@@ -1936,6 +1945,127 @@ void runOutlineTests() {
     cone.setPosition(0.0f, 0.0f, -0.8f);
     renderTo(scene2, target, TD_OUTLINE);
     dump("outline: cone poking out of sphere, front-on");
+  }
+
+  // ---- O13. a plain frame is the painter's frame ----
+  // TD_OUTLINE with no depth test over filled, attribute-less objects of
+  // one color, all in front of the near plane, is drawn unsorted
+  // (lastFramePlain()). the same scene with one more object of another
+  // color, a box off the target's side, is drawn in the painter's order,
+  // and the two frames are the same pixel for pixel: the barrel alone, a
+  // cone poking out of a sphere, and three overlapping spheres, two of them
+  // one line group and one inkless, each at eight turns. the plain frame
+  // drew the painter's faces less the box's.
+  {
+    TD_SphereMesh sphereMesh;
+    TD_ConeMesh coneMesh;
+    TD_BoxMesh boxMesh;
+    static uint8_t plainFb[H][W];
+    long differ = 0, frames = 0, notPlain = 0, notPainter = 0, counts = 0;
+    for (int which = 0; which < 3; ++which)
+      for (int turn = 0; turn < 8; ++turn) {
+        TD_Scene scene;
+        TD_Object a(which == 0 ? barrel_mesh : (const TD_Mesh &)sphereMesh);
+        TD_Object b(which == 1 ? (const TD_Mesh &)coneMesh : (const TD_Mesh &)sphereMesh);
+        TD_Object c(sphereMesh), side(boxMesh);
+        setupK5(scene, a);
+        a.setRotation(TILT, 0.7f + 0.37f * (float)turn, 0.11f * (float)turn);
+        if (which == 1) {
+          scene.add(b);
+          b.setScale(0.5f);
+          b.setRotation(-(float)M_PI / 2 + 0.2f * (float)turn, 0.3f * (float)turn, 0.0f);
+          b.setPosition(0.0f, 0.0f, -0.8f);
+        }
+        if (which == 2) {
+          scene.add(b);
+          scene.add(c);
+          a.setScale(0.8f);
+          b.setScale(0.6f);
+          c.setScale(0.5f);
+          b.setPosition(0.7f, 0.2f + 0.05f * (float)turn, -0.3f);
+          c.setPosition(-0.6f, -0.3f, 0.1f * (float)turn - 0.6f);
+          a.setInkGroup(1);
+          b.setInkGroup(1);
+          c.setInk(turn & 1);
+        }
+        renderToChecked(scene, target, TD_OUTLINE);
+        if (!scene.renderer().lastFramePlain()) ++notPlain;
+        const uint32_t drawn = scene.renderer().lastDrawCount();
+        std::memcpy(plainFb, fb, sizeof fb);
+        scene.add(side);
+        side.setColor(0x07E0);
+        side.setScale(0.1f);
+        side.setPosition(40.0f, 0.0f, 0.0f);  // far off the target's side, in front of the plane
+        renderToChecked(scene, target, TD_OUTLINE);
+        if (scene.renderer().lastFramePlain()) ++notPainter;
+        if (scene.renderer().lastDrawCount() < drawn || scene.renderer().lastDrawCount() > drawn + 6) ++counts;
+        if (std::memcmp(plainFb, fb, sizeof fb) != 0) ++differ;
+        ++frames;
+      }
+    CHECK(notPlain == 0 && notPainter == 0,
+          "a plain scene must draw unsorted and one of two colors sorted (%ld and %ld of %ld frames did not)",
+          notPlain, notPainter, frames);
+    CHECK(differ == 0, "the plain frame must be the painter's frame: %ld of %ld differ", differ, frames);
+    CHECK(counts == 0, "the plain frame must draw the painter's faces less the box's (%ld of %ld frames)", counts,
+          frames);
+
+    // not plain: an object that does not fill, a white one, the depth test
+    TD_Scene scene;
+    TD_Object obj(barrel_mesh);
+    setupK5(scene, obj);
+    renderToChecked(scene, target, TD_OUTLINE);
+    const bool plain = scene.renderer().lastFramePlain();
+    obj.setFill(false);
+    renderToChecked(scene, target, TD_OUTLINE);
+    const bool unfilled = scene.renderer().lastFramePlain();
+    obj.setFill(true);
+    obj.setMaterial(TD_MATERIAL_WHITE);
+    renderToChecked(scene, target, TD_OUTLINE);
+    const bool white = scene.renderer().lastFramePlain();
+    obj.setMaterial(TD_MATERIAL_LIT);
+    scene.setOutlineDepthTest(true);
+    renderToChecked(scene, target, TD_OUTLINE);
+    const bool tested = scene.renderer().lastFramePlain();
+    scene.setOutlineDepthTest(false);
+    renderToChecked(scene, target, TD_SOLID);
+    const bool solid = scene.renderer().lastFramePlain();
+    CHECK(plain && !unfilled && !white && !tested && !solid,
+          "plain: the barrel %d, unfilled %d, white %d, under the depth test %d, solid %d", (int)plain,
+          (int)unfilled, (int)white, (int)tested, (int)solid);
+  }
+
+  // ---- O14. fills that do not paint ----
+  // setOutlinePaint(false): on a cleared target the frame is the default's
+  // (a dark fill only painted dark); over a lit target the default's fills
+  // erase what is under the barrel and the unpainted ones leave it lit.
+  {
+    TD_Scene scene;
+    TD_Object obj(barrel_mesh);
+    setupK5(scene, obj);
+    renderToChecked(scene, target, TD_OUTLINE);
+    static uint8_t painted[H][W];
+    std::memcpy(painted, fb, sizeof fb);
+    CHECK(scene.renderer().outlinePaint(), "the outline's fills must paint by default");
+    scene.renderer().setOutlinePaint(false);
+    renderToChecked(scene, target, TD_OUTLINE);
+    CHECK(std::memcmp(painted, fb, sizeof fb) == 0, "unpainted fills on a cleared target must draw the same frame");
+
+    TD_MonoTarget over(tdTestPlot, nullptr, (int16_t)W, (int16_t)H);
+    over.setAutoClear(false);
+    long erased = 0, kept = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      scene.renderer().setOutlinePaint(pass == 0);
+      std::memset(fb, 1, sizeof fb);
+      scene.renderer().setMode(TD_OUTLINE);
+      CHECK(scene.renderer().render(scene, scene.camera, over), "render over a lit target failed");
+      long dark = 0;
+      for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) dark += fb[y][x] ? 0 : 1;
+      (pass == 0 ? erased : kept) = dark;
+    }
+    CHECK(erased > 100 && kept == 0, "painted fills must erase a lit target under the barrel (%ld px) and unpainted ones none (%ld)",
+          erased, kept);
+    scene.renderer().setOutlinePaint(true);
   }
 
   CHECK(oobCount == 0, "outline suite plotted out of bounds %ld times", oobCount);

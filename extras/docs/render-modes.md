@@ -104,6 +104,28 @@ Three per-object switches shape the lines:
   parts sunk into each other, like cheeks on a head, show only the contour
   of their union. A frame with a group costs 1 B/pixel more.
 
+### Plain frames
+
+A frame whose order cannot matter is drawn unsorted: no depth test, every
+object filled and not white, no face attributes (so no decal and no white
+face), one base color, and nothing behind the near plane. Every fill is
+then dark and keeps only each pixel's nearest depth, and every line is lit
+where the depths let it through, so the frame is the painter's, pixel for
+pixel, without the sort, the draw records or the keys.
+`renderer.lastFramePlain()` says whether the last pass was one. Any other
+outline frame is drawn in the painter's order, as before.
+
+### Fills that do not paint
+
+A fill paints the background shade over what the target holds, so a face
+hides whatever was drawn there before the pass. A sketch that clears its
+target and draws its whole picture in one pass has nothing under the fills:
+`scene.renderer().setOutlinePaint(false)` makes a dark fill keep its depth
+and paint no pixel. On an ordered dither the frame is the same; under a
+diffusion dither a pixel not painted counts as untouched. A
+`TD_MATERIAL_WHITE` face's fill always paints, and the depth test does not
+read the setting.
+
 ### The depth test
 
 By default the fills are painter-sorted and only the ink is depth-tested.

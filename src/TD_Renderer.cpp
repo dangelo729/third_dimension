@@ -61,6 +61,16 @@ static const int TD_CLIP_CAP = 12;
 // face, and the cut pass after it keys and records it.
 static const float TD_CUT_MARK = -2e30f;
 
+// the plain outline frame (drawOutlinePlain) takes only vertices nearer
+// than this: a face's mean depth over such a loop is finite, so no face of
+// the frame would have been skipped for its key.
+static const float TD_PLAIN_FAR = 1e30f;
+
+// fillTri's column test reads corners within this many pixels of 0: there
+// an edge's x on a row, found from its corners in float, is within 4e-4 px
+// of the span between them.
+static const float TD_NARROW_REACH = 1024.0f;
+
 // facing bits (faceFront_), meaningful only while drawing a TD_OUTLINE frame.
 // UNKNOWN covers faces the record loop never classified (near-skipped, or a
 // decal's slot): the neighbor isn't drawn, so an edge against it inks as the
@@ -488,6 +498,25 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   pcx_ = pcx;
   pcy_ = pcy;
   bool crossed = false;  // some face of the frame crosses the plane, and is kept
+  inkMesh_ = nullptr;
+  inkKeys_ = true;
+  lastPlain_ = false;
+
+  // a plain outline frame is the same in any face order (drawOutlinePlain),
+  // so it is neither keyed nor sorted: TD_OUTLINE with no depth test, every
+  // kept object filled and not white, with no face attributes (so no decal
+  // and no white face) and of one base color, and, found by the transform
+  // below, every vertex in front of the near plane and nearer than
+  // TD_PLAIN_FAR.
+  bool plain = mode_ == TD_OUTLINE && !outlineDepthTest_;
+  const TD_Object *first = nullptr;
+  for (const TD_Object *o = scene.firstObject(); o && plain; o = o->next_) {
+    if (!tdKeepObject(*o)) continue;
+    if (!first) first = o;
+    plain = o->fill() && o->material() != TD_MATERIAL_WHITE && o->mesh().fattr == nullptr &&
+            o->color() == first->color();
+  }
+  const bool plainAsked = plain;
 
   // per-object transform into the shared buffers
   uint32_t vertBase = 0, faceBase = 0;
@@ -525,49 +554,17 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
       if (pz < nearZ) {  // the face pass below clips or skips their faces
         sx_[gi] = 0.0f;
         sy_[gi] = 0.0f;
+        plain = false;
         continue;
       }
+      if (!(pz < TD_PLAIN_FAR)) plain = false;  // or not finite
       sx_[gi] = pcx + focal * px / pz;  // multiply before divide
       sy_[gi] = pcy - focal * py / pz;  // the one y-flip in the library
     }
 
-    // mean view depth over each face's original polygon loop (true faces
-    // sort; fan diagonals never skew the key). a face with a loop vertex
-    // closer than nearSkip is keyed over its loop clipped at the near plane
-    // (cutKey), or skipped when none of it is in front or there is no plane
-    // to clip at. a non-finite mean (NaN vertex) degrades to a skipped face
-    // instead of poisoning the sort. a face cut by the plane is marked
-    // (TD_CUT_MARK) for the cut pass after the record loop.
-    for (uint16_t f = 0; f < msh.nfaces; ++f) {
-      uint16_t loopStart = msh.faces[f][2], loopCount = msh.faces[f][3];
-      float zsum = 0.0f;
-      bool skip = false;
-      for (uint16_t k = 0; k < loopCount; ++k) {
-        float z = sz_[vertBase + msh.faceVerts[loopStart + k]];
-        if (z < nearZ) {
-          skip = true;
-          break;
-        }
-        zsum += z;
-      }
-      float fz = -1e30f;
-      if (!skip) {
-        fz = zsum / (float)loopCount;
-        if (!isfinite(fz)) {
-          fz = -1e30f;
-          skip = true;
-        }
-      } else if (clipOn) {
-        fz = cutKey(msh, vertBase, loopStart, loopCount);
-        skip = fz <= -1e29f;
-        if (!skip) {
-          fz = TD_CUT_MARK;
-          crossed = true;
-        }
-      }
-      if (skip) ++lastSkipped_;
-      faceZ_[faceBase + f] = fz;
-    }
+    // the faces' keys now, or, for a frame that began plain, after the loop
+    // if it did not stay so
+    if (!plainAsked) faceKeys(nKept, clipOn, nearZ, crossed);
 
     vertBase += msh.nverts;
     faceBase += msh.nfaces;
@@ -577,6 +574,14 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   // none (the outline depth buffer may be unallocated or smaller than the
   // target).
   if (nKept == 0) return;
+
+  if (plain) {
+    lastPlain_ = true;
+    drawOutlinePlain(target, nKept);
+    return;
+  }
+  if (plainAsked)
+    for (uint16_t oi = 0; oi < nKept; ++oi) faceKeys(oi, clipOn, nearZ, crossed);
 
   // frontness is tested per triangle: a non-planar quad's fan triangles may
   // disagree, and the face draws if any of them fronts. decal faces join the
@@ -887,6 +892,130 @@ void TD_Renderer::drawFrame(const TD_Scene &scene, const TD_Camera &camera,
   lastDrawn_ = nRec;
 }
 
+// the sort keys of kept object oi's faces, into faceZ_: mean view depth over
+// each face's original polygon loop (true faces sort; fan diagonals never
+// skew the key). a face with a loop vertex closer than nearSkip is keyed
+// over its loop clipped at the near plane (cutKey), or skipped when none of
+// it is in front or there is no plane to clip at. a non-finite mean (NaN
+// vertex) degrades to a skipped face instead of poisoning the sort. a face
+// cut by the plane is marked (TD_CUT_MARK) for the cut pass after the
+// record loop, and sets `crossed`.
+void TD_Renderer::faceKeys(uint16_t oi, bool clipOn, float nearZ, bool &crossed) {
+  const ObjFrame &of = objs_[oi];
+  const TD_Mesh &msh = *of.mesh;
+  const uint32_t vertBase = of.vertBase, faceBase = of.faceBase;
+  for (uint16_t f = 0; f < msh.nfaces; ++f) {
+    uint16_t loopStart = msh.faces[f][2], loopCount = msh.faces[f][3];
+    float zsum = 0.0f;
+    bool skip = false;
+    for (uint16_t k = 0; k < loopCount; ++k) {
+      float z = sz_[vertBase + msh.faceVerts[loopStart + k]];
+      if (z < nearZ) {
+        skip = true;
+        break;
+      }
+      zsum += z;
+    }
+    float fz = -1e30f;
+    if (!skip) {
+      fz = zsum / (float)loopCount;
+      if (!isfinite(fz)) {
+        fz = -1e30f;
+        skip = true;
+      }
+    } else if (clipOn) {
+      fz = cutKey(msh, vertBase, loopStart, loopCount);
+      skip = fz <= -1e29f;
+      if (!skip) {
+        fz = TD_CUT_MARK;
+        crossed = true;
+      }
+    }
+    if (skip) ++lastSkipped_;
+    faceZ_[faceBase + f] = fz;
+  }
+}
+
+// one plain TD_OUTLINE frame (drawFrame says which frames are plain), with
+// no draw record, no sort key and no sort. every fill is dark and keeps
+// only the nearest depth of each pixel (and that fill's line group), and
+// every line is lit where the depths let it through, so the faces' order
+// changes no pixel: each object's faces are classified and its front faces
+// filled, in mesh order, then each object's front faces inked. the ink
+// works out a face's key itself, and only for a face with an edge that
+// inks. one thing does follow the order: where two fills of different line
+// groups are exactly as near at a pixel, the first drawn keeps it.
+void TD_Renderer::drawOutlinePlain(TD_RenderTarget &target, uint16_t nKept) {
+  const uint32_t npix = (uint32_t)tw_ * (uint32_t)th_;
+  for (uint32_t i = 0; i < npix; ++i) depth_[i] = FLT_MAX;
+  groupsOn_ = false;
+  for (uint16_t oi = 0; oi < nKept; ++oi) groupsOn_ = groupsOn_ || objs_[oi].group != 0;
+  if (groupsOn_)
+    for (uint32_t i = 0; i < npix; ++i) groups_[i] = 0;
+  depthTestOn_ = false;
+  groupsStamp_ = false;
+  celSpanOn_ = false;
+
+  uint32_t nDrawn = 0;
+  depthOn_ = true;
+  depthFlat_ = 0.0f;
+  for (uint16_t oi = 0; oi < nKept; ++oi) {
+    const ObjFrame &of = objs_[oi];
+    const TD_Mesh &msh = *of.mesh;
+    const uint32_t vb = of.vertBase, fb = of.faceBase;
+    depthGroup_ = of.group;
+    for (uint16_t f = 0; f < msh.nfaces; ++f) {
+      const uint16_t triStart = msh.faces[f][0], triCount = msh.faces[f][1];
+      bool anyFront = false;
+      for (uint16_t t = triStart; t < triStart + triCount && !anyFront; ++t) {
+        uint16_t a = msh.tris[t][0], b = msh.tris[t][1], c = msh.tris[t][2];
+        float ax = sx_[vb + a], ay = sy_[vb + a];
+        float cross =
+            (sx_[vb + b] - ax) * (sy_[vb + c] - ay) - (sy_[vb + b] - ay) * (sx_[vb + c] - ax);
+        anyFront = cullSign_ * cross > 0.0f;
+      }
+      faceFront_[fb + f] = anyFront ? TD_FACING_FRONT : TD_FACING_BACK;
+      if (!anyFront) continue;
+      ++nDrawn;
+      TD_MaterialCtx ctx;
+      ctx.mat = (uint8_t)TD_MATERIAL_BLACK;
+      ctx.mode = mode_;
+      ctx.baseColor = of.baseColor;
+      ctx.objectIdx = oi;
+      ctx.faceIdx = f;
+      target.setMaterial(ctx);
+      for (uint16_t t = triStart; t < triStart + triCount; ++t) {
+        uint16_t a = msh.tris[t][0], b = msh.tris[t][1], c = msh.tris[t][2];
+        fillTri(target, sx_[vb + a], sy_[vb + a], sz_[vb + a], sx_[vb + b], sy_[vb + b],
+                sz_[vb + b], sx_[vb + c], sy_[vb + c], sz_[vb + c]);
+      }
+    }
+  }
+  depthOn_ = false;
+
+  inkKeys_ = false;  // faceZ_ holds no key this frame
+  for (uint16_t oi = 0; oi < nKept; ++oi) {
+    const ObjFrame &of = objs_[oi];
+    if (!of.ink) continue;  // it filled; it inks nothing
+    const TD_Mesh &msh = *of.mesh;
+    const uint32_t fb = of.faceBase;
+    for (uint16_t f = 0; f < msh.nfaces; ++f) {
+      if (faceFront_[fb + f] != TD_FACING_FRONT) continue;
+      TD_MaterialCtx ctx;
+      ctx.mat = TD_MATERIAL_WHITE;
+      ctx.mode = mode_;
+      ctx.baseColor = of.baseColor;
+      ctx.objectIdx = oi;
+      ctx.faceIdx = f;
+      target.setMaterial(ctx);
+      outlineClassifiedLoop(target, of, f);
+    }
+  }
+  inkKeys_ = true;
+
+  lastDrawn_ = nDrawn;
+}
+
 // the painter sort's order over DrawRec: whether a is drawn before b.
 //   1. grp ascending   — all body faces (0) before all decals (1)
 //   2. z descending    — far first within a group
@@ -965,6 +1094,20 @@ void TD_Renderer::fillTri(TD_RenderTarget &t, float x0, float y0, float s0, floa
   if (fye > (float)th_) fye = (float)th_;
   int ys = (int)fys;
   int ye = (int)fye - 1;
+  if (ye < ys) return;  // no row's center between its top and its bottom
+
+  // no column's center between its leftmost and rightmost corner either: no
+  // span of it would hold a pixel. a span's pixels are the centers from
+  // ceil(xl - 0.5) up to ceil(xr - 0.5), and its ends lie within 4e-4 px of
+  // the corners' span (TD_NARROW_REACH): the test allows a thousandth of a
+  // pixel past each corner. corners further out, or not finite, are not
+  // tested.
+  float xlo = x0 < x1 ? x0 : x1, xhi = x0 < x1 ? x1 : x0;
+  if (x2 < xlo) xlo = x2;
+  if (x2 > xhi) xhi = x2;
+  if (xlo >= -TD_NARROW_REACH && xhi <= TD_NARROW_REACH &&
+      ceilf(xlo - 0.501f) >= ceilf(xhi - 0.499f))
+    return;
 
   for (int y = ys; y <= ye; ++y) {
     float yc = y + 0.5f;
@@ -1019,7 +1162,8 @@ void TD_Renderer::fillSpan(TD_RenderTarget &t, int y, float xl, float xr, float 
 
 // the outline fill's span: fillSpan's exact pixel selection, each pixel
 // keeping the nearer of its stored depth and this span's interpolated view
-// depth, then the flat background shade through the ordinary span path.
+// depth, then the flat background shade through the ordinary span path
+// (a dark one not painted under setOutlinePaint(false)).
 void TD_Renderer::depthFillSpan(TD_RenderTarget &t, int y, float xl, float xr, float zl,
                                 float zr) {
   if (!(xl <= xr)) return;
@@ -1050,7 +1194,7 @@ void TD_Renderer::depthFillSpan(TD_RenderTarget &t, int y, float xl, float xr, f
       if (z < row[x]) row[x] = z;
     }
   }
-  fillSpan(t, y, xl, xr, depthFlat_, depthFlat_);
+  if (outlinePaint_ || depthFlat_ != 0.0f) fillSpan(t, y, xl, xr, depthFlat_, depthFlat_);
 }
 
 // the outline fill's span under the depth test: fillSpan's exact pixel
@@ -1301,27 +1445,41 @@ void TD_Renderer::drawLineDepth(TD_RenderTarget &t, float x0, float y0, float z0
   if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1))) return;
   const float bx = (float)TD_GUARD_BAND * (float)tw_;
   const float by = (float)TD_GUARD_BAND * (float)th_;
-  const float dxf = x1 - x0, dyf = y1 - y0, dzf = z1 - z0;
-  if (!(isfinite(dxf) && isfinite(dyf))) return;  // as in drawLineShade
-  float t0 = 0.0f, t1 = 1.0f;
-  if (!clipToBand(x0, y0, dxf, dyf, bx, by, t0, t1)) return;
-  if (t1 < 1.0f) {
-    x1 = x0 + t1 * dxf;
-    y1 = y0 + t1 * dyf;
-    z1 = z0 + t1 * dzf;
+  // a line with both ends inside the band is left as it is by the clip
+  // (every entering ratio at most 0, every leaving one at least 1) and by
+  // the hold, so neither is run; its ends are small enough to floor by an
+  // integer conversion.
+  const bool inBand = x0 >= -bx && x0 <= bx && x1 >= -bx && x1 <= bx && y0 >= -by && y0 <= by &&
+                      y1 >= -by && y1 <= by;
+  int ix0, iy0, ix1, iy1;
+  if (inBand) {
+    ix0 = (int)x0, iy0 = (int)y0, ix1 = (int)x1, iy1 = (int)y1;
+    if ((float)ix0 > x0) --ix0;
+    if ((float)iy0 > y0) --iy0;
+    if ((float)ix1 > x1) --ix1;
+    if ((float)iy1 > y1) --iy1;
+  } else {
+    const float dxf = x1 - x0, dyf = y1 - y0, dzf = z1 - z0;
+    if (!(isfinite(dxf) && isfinite(dyf))) return;  // as in drawLineShade
+    float t0 = 0.0f, t1 = 1.0f;
+    if (!clipToBand(x0, y0, dxf, dyf, bx, by, t0, t1)) return;
+    if (t1 < 1.0f) {
+      x1 = x0 + t1 * dxf;
+      y1 = y0 + t1 * dyf;
+      z1 = z0 + t1 * dzf;
+    }
+    if (t0 > 0.0f) {
+      x0 = x0 + t0 * dxf;
+      y0 = y0 + t0 * dyf;
+      z0 = z0 + t0 * dzf;
+    }
+    holdToBand(x0, bx);
+    holdToBand(y0, by);
+    holdToBand(x1, bx);
+    holdToBand(y1, by);
+    ix0 = (int)floorf(x0), iy0 = (int)floorf(y0);
+    ix1 = (int)floorf(x1), iy1 = (int)floorf(y1);
   }
-  if (t0 > 0.0f) {
-    x0 = x0 + t0 * dxf;
-    y0 = y0 + t0 * dyf;
-    z0 = z0 + t0 * dzf;
-  }
-  holdToBand(x0, bx);
-  holdToBand(y0, by);
-  holdToBand(x1, bx);
-  holdToBand(y1, by);
-
-  int ix0 = (int)floorf(x0), iy0 = (int)floorf(y0);
-  int ix1 = (int)floorf(x1), iy1 = (int)floorf(y1);
   int dx = abs(ix1 - ix0), sx = ix0 < ix1 ? 1 : -1;
   int dy = -abs(iy1 - iy0), sy = iy0 < iy1 ? 1 : -1;
   int err = dx + dy;
@@ -1409,11 +1567,32 @@ bool TD_Renderer::inkTables(const TD_Mesh &msh, const uint16_t *&oppTab,
 // visited.
 void TD_Renderer::outlineClassifiedLoop(TD_RenderTarget &t, const ObjFrame &of, uint16_t face) {
   const TD_Mesh &msh = *of.mesh;
-  const uint16_t *oppTab;
-  const uint8_t *flagTab;
-  if (!inkTables(msh, oppTab, flagTab)) return;
+  // the tables of the mesh last inked stay in hand: one lookup an object
+  if (inkMesh_ != &msh) {
+    inkHave_ = inkTables(msh, inkOpp_, inkFlags_);
+    inkMesh_ = &msh;
+  }
+  if (!inkHave_) return;
+  const uint16_t *oppTab = inkOpp_;
+  const uint8_t *flagTab = inkFlags_;
   const uint32_t vb = of.vertBase;
   const uint16_t loopStart = msh.faces[face][2], loopCount = msh.faces[face][3];
+  const bool back = faceFront_[of.faceBase + face] == TD_FACING_BACK;
+  // a face none of whose edges inks draws nothing: no slope, no tolerance
+  bool any = false;
+  for (uint16_t k = 0; k < loopCount && !any; ++k)
+    any = tdInks(oppTab, flagTab, faceFront_ + of.faceBase, (uint16_t)(loopStart + k), back);
+  if (!any) return;
+  // its key: the frame's, or in a plain frame, which keys none, the same
+  // mean worked out here
+  float key;
+  if (inkKeys_) {
+    key = faceZ_[of.faceBase + face];
+  } else {
+    float zsum = 0.0f;
+    for (uint16_t k = 0; k < loopCount; ++k) zsum += sz_[vb + msh.faceVerts[loopStart + k]];
+    key = zsum / (float)loopCount;
+  }
   float slope = 0.0f;
   for (uint16_t k = 0; k < loopCount; ++k) {
     uint32_t i = vb + msh.faceVerts[loopStart + k];
@@ -1425,8 +1604,7 @@ void TD_Renderer::outlineClassifiedLoop(TD_RenderTarget &t, const ObjFrame &of, 
     if (s > slope) slope = s;
   }
   // a flat face has no slope; the relative term absorbs interpolation noise
-  const float tol = TD_OUTLINE_DEPTH_TOL_PX * slope + fabsf(faceZ_[of.faceBase + face]) * 1e-5f;
-  const bool back = faceFront_[of.faceBase + face] == TD_FACING_BACK;
+  const float tol = TD_OUTLINE_DEPTH_TOL_PX * slope + fabsf(key) * 1e-5f;
   for (uint16_t k = 0; k < loopCount; ++k) {
     const uint16_t slot = (uint16_t)(loopStart + k);
     if (!tdInks(oppTab, flagTab, faceFront_ + of.faceBase, slot, back)) continue;

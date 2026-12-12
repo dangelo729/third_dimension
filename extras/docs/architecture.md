@@ -115,7 +115,11 @@ One `scene.render(target)` call performs, in order:
    closed. Under `setOutlineDepthTest(true)` the buffer holds 1/z instead,
    every fill pixel is depth-tested too, ink records its depth, and the
    buffer persists across `renderPass()` calls until `render()` or
-   `clearOutlineDepth()` clears it.
+   `clearOutlineDepth()` clears it. A plain outline frame (no depth test,
+   every object filled and not white, no face attributes, one base color,
+   nothing behind the near plane) skips stage 6's sort and its records:
+   each object's faces are classified and filled in mesh order, then inked,
+   to the same pixels (`render-modes.md`, Plain frames).
 8. **Spans.** Each scanline segment clamps to the viewport and crosses the seam
    once: `target.plotShadeSpan(y, xs, xe, leftEdgeX, leftShade, shadeSlope)`.
    Under `TD_CEL`, a LIT span is first split at band-threshold crossings into
